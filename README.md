@@ -1,4 +1,4 @@
-# LogSentinel SOC API
+# LogSentinel SOC
 
 ![Python](https://img.shields.io/badge/python-3.10+-blue) ![FastAPI](https://img.shields.io/badge/FastAPI-0.100.0-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green)
 
