@@ -108,8 +108,13 @@ def send_to_cloud(features: list, source_ip: str):
                 clean_lines.append(line)
         body = "\n".join(clean_lines).strip()
 
+        print(f"[DEBUG] body: {repr(body[:400])}")
+
         return json.loads(body)
 
+    except json.JSONDecodeError:
+        print(f"[SEND ERROR] Bad JSON: {repr(body[:400])}")
+        return None
     except Exception as e:
         print(f"[SEND ERROR] {e}")
         return None
