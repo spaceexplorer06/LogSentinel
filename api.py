@@ -6,11 +6,24 @@ from datetime import datetime
 import joblib
 import os
 import time
+import sqlite3
+import json
+import threading
 
 # ================= ENV =================
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 
 app = FastAPI(title="LogSentinel SOC API")
+
+# ================= SILENCE ENGINE =================
+from silence_engine import SilenceEngine
+silence = SilenceEngine()
+
+# ================= GEO IP TRACKER =================
+from geo_tracker import enrich_record as geo_enrich
+
+# ================= LLM EXPLAINER =================
+from llm_explainer import enrich_with_llm, llm_status
 
 # ================= LOAD MODELS =================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -79,12 +92,33 @@ MITRE_MAP = {
         {"tactic": "Exfiltration", "technique": "TA0010", "name": "Exfiltration (General)"}
     ],
     "Persistence (Low-and-Slow)": [
-        {"tactic": "Persistence", "technique": "T1053", "name": "Scheduled Task/Job (example)"},
-        {"tactic": "Command and Control", "technique": "T1071", "name": "Application Layer Protocol (example)"},
+        {"tactic": "Persistence", "technique": "T1053", "name": "Scheduled Task/Job"},
+        {"tactic": "Command and Control", "technique": "T1071", "name": "Application Layer Protocol"},
     ],
     "Network Silence": [
-        {"tactic": "Defense Evasion", "technique": "T1562", "name": "Impair Defenses (conceptual)"},
+        {"tactic": "Defense Evasion", "technique": "T1562", "name": "Impair Defenses"},
     ],
+}
+
+# ================= KILL CHAIN STAGE ORDERING =================
+# Used for incident chaining — higher index = later in kill chain
+KILL_CHAIN_ORDER = {
+    "Reconnaissance": 1,
+    "Persistence": 2,
+    "Command and Control": 3,
+    "Exfiltration": 4,
+    "Impact": 5,
+}
+
+# ================= ATTACK RISK WEIGHTS =================
+# How much each attack type contributes to session risk score
+ATTACK_RISK_WEIGHTS = {
+    "Port Scan": 30,
+    "DoS": 60,
+    "Data Exfiltration": 70,
+    "Persistence (Low-and-Slow)": 40,
+    "Network Silence": 20,
+    "Unknown": 35,
 }
 
 # ================= PAYLOAD =================
@@ -123,6 +157,24 @@ health_state = {
 }
 HEALTH_BETA = 0.05
 
+# ---------- SESSION RISK SCORE ----------
+# Rolling session risk (0–100) that accumulates from attack detections
+session_risk = {
+    "score": 0.0,          # current risk score (0–100)
+    "ema_alpha": 0.15,     # how fast risk decays back to benign
+    "last_attack_time": None,
+    "decay_rate": 0.02,    # per-second decay when no attack is seen
+}
+
+# ---------- INCIDENT TRACKER ----------
+# Groups temporally-related attack events into named incidents
+INCIDENT_WINDOW_SEC = 300   # 5-minute window to group events into one incident
+incident_state = {
+    "active": None,         # current open incident dict or None
+    "history": [],          # list of completed incidents
+    "incident_counter": 0,
+}
+
 # ================= LEARNING PARAMS =================
 EMA_ALPHA = 0.05
 PROMOTION_COUNT = 50
@@ -135,7 +187,6 @@ SILENCE_BPS_TH = 200.0
 SILENCE_RATIO_TH = 0.8
 
 # ================= UTILS =================
-
 import requests
 
 # ================= TELEGRAM ALERT =================
@@ -143,7 +194,6 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8214370814:AAHwZcyqjO
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "1714048754")
 
 def send_telegram_alert(message: str):
-    """Send a simple alert message to Telegram."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -155,10 +205,6 @@ def send_telegram_alert(message: str):
 
 
 def build_telegram_message(record: dict) -> str | None:
-    """
-    Build a rich Telegram alert message from a prediction record.
-    Returns None for BENIGN records (no alert needed).
-    """
     label = record.get("label", "BENIGN")
     if label == "BENIGN":
         return None
@@ -170,14 +216,10 @@ def build_telegram_message(record: dict) -> str | None:
     source = record.get("source", "unknown")
     mahal = record.get("mahal_distance")
     anomaly_score = record.get("anomaly_score")
+    risk_score = record.get("session_risk_score", 0)
+    incident_id = record.get("incident_id")
 
-    # Choose emoji based on severity / label
-    if label == "ATTACK":
-        emoji = "🚨"
-    elif label == "SILENCE":
-        emoji = "🔇"
-    else:
-        emoji = "⚠️"
+    emoji = "🚨" if label == "ATTACK" else ("🔇" if label == "SILENCE" else "⚠️")
 
     lines = [
         f"{emoji} <b>LogSentinel SOC Alert</b> {emoji}",
@@ -188,15 +230,17 @@ def build_telegram_message(record: dict) -> str | None:
         f"⚔️ <b>Attack Type:</b> {attack_type}",
         f"🔗 <b>Kill Chain Stage:</b> {kill_chain}",
         f"📊 <b>Confidence:</b> {confidence:.1f}%",
+        f"🌡️ <b>Session Risk Score:</b> {risk_score:.0f}/100",
     ]
+
+    if incident_id:
+        lines.append(f"🔖 <b>Incident:</b> {incident_id}")
 
     if anomaly_score is not None and anomaly_score > 0:
         lines.append(f"📈 <b>Anomaly Score (MSE):</b> {anomaly_score:.6f}")
-
     if mahal is not None:
         lines.append(f"📐 <b>Mahalanobis Distance:</b> {mahal:.3f}")
 
-    # MITRE ATT&CK techniques
     mitre = record.get("mitre_attack")
     if mitre:
         lines.append(f"")
@@ -204,7 +248,6 @@ def build_telegram_message(record: dict) -> str | None:
         for m in mitre:
             lines.append(f"  • [{m.get('technique')}] {m.get('name')} <i>({m.get('tactic')})</i>")
 
-    # Top deviating features
     top = record.get("top_deviating_features")
     if top:
         lines.append(f"")
@@ -216,23 +259,41 @@ def build_telegram_message(record: dict) -> str | None:
             direction = "▲" if z > 0 else "▼"
             lines.append(f"  {direction} {feat}: z={z:+.2f}, contrib={contrib:.2f}")
 
-    # Explanations (first one only to keep message concise)
     explanations = record.get("explanations")
     if explanations:
-        first_exp = explanations[0]
-        why = first_exp.get("why", "")
+        why = explanations[0].get("why", "")
         if why:
             lines.append(f"")
             lines.append(f"💡 <b>Why:</b> {why}")
 
-    lines.append(f"")
-    lines.append(f"<i>— LogSentinel Autonomous SOC</i>")
+    # ── LLM NARRATIVE ──
+    narrative = record.get("llm_narrative")
+    if narrative:
+        lines.append(f"")
+        lines.append(f"🤖 <b>AI Analysis:</b> {narrative}")
 
+    exec_summary = record.get("llm_exec_summary")
+    if exec_summary:
+        lines.append(f"📋 <b>Exec Summary:</b> {exec_summary}")
+
+    next_stage = record.get("next_stage")
+    if next_stage:
+        ns  = next_stage.get("next_stage", "?")
+        pct = next_stage.get("probability", 0)
+        eta = next_stage.get("eta_minutes", "?")
+        lines.append(f"")
+        lines.append(f"🔮 <b>Predicted Next:</b> {ns} ({pct}% · ETA {eta} min)")
+        rationale = next_stage.get("llm_rationale")
+        if rationale:
+            lines.append(f"   ↳ <i>{rationale}</i>")
+
+    llm_on = record.get("llm_powered", False)
+    lines.append(f"")
+    lines.append(f"<i>— LogSentinel Autonomous SOC {'| 🤖 AI-Enhanced' if llm_on else ''}</i>")
     return "\n".join(lines)
 
 
 def py(v):
-    """Convert NumPy scalars to native Python types (JSON-safe)."""
     if isinstance(v, (np.float32, np.float64)):
         return float(v)
     if isinstance(v, (np.int32, np.int64)):
@@ -240,13 +301,216 @@ def py(v):
     return v
 
 
+# ================= SQLITE PERSISTENCE =================
+DB_PATH = os.path.join(BASE_DIR, "logsentinel_events.db")
+_db_lock = threading.Lock()
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT,
+                label TEXT,
+                attack_type TEXT,
+                kill_chain_stage TEXT,
+                confidence REAL,
+                anomaly_score REAL,
+                mahal_distance REAL,
+                session_risk_score REAL,
+                incident_id TEXT,
+                source TEXT,
+                payload_json TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS incidents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                incident_id TEXT UNIQUE,
+                first_seen TEXT,
+                last_seen TEXT,
+                attack_types TEXT,
+                kill_chain_stages TEXT,
+                peak_risk REAL,
+                event_count INTEGER,
+                status TEXT
+            )
+        """)
+        conn.commit()
+
+def db_insert_event(record: dict):
+    with _db_lock:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("""
+                INSERT INTO events
+                (timestamp, label, attack_type, kill_chain_stage, confidence,
+                 anomaly_score, mahal_distance, session_risk_score, incident_id, source, payload_json)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """, (
+                record.get("timestamp"),
+                record.get("label"),
+                record.get("attack_type"),
+                record.get("kill_chain_stage"),
+                record.get("confidence"),
+                record.get("anomaly_score"),
+                record.get("mahal_distance"),
+                record.get("session_risk_score"),
+                record.get("incident_id"),
+                record.get("source"),
+                json.dumps(record),
+            ))
+            conn.commit()
+
+def db_upsert_incident(incident: dict):
+    with _db_lock:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("""
+                INSERT INTO incidents
+                (incident_id, first_seen, last_seen, attack_types, kill_chain_stages, peak_risk, event_count, status)
+                VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(incident_id) DO UPDATE SET
+                    last_seen=excluded.last_seen,
+                    attack_types=excluded.attack_types,
+                    kill_chain_stages=excluded.kill_chain_stages,
+                    peak_risk=excluded.peak_risk,
+                    event_count=excluded.event_count,
+                    status=excluded.status
+            """, (
+                incident["incident_id"],
+                incident["first_seen"],
+                incident["last_seen"],
+                json.dumps(list(incident["attack_types"])),
+                json.dumps(list(incident["kill_chain_stages"])),
+                incident["peak_risk"],
+                incident["event_count"],
+                incident["status"],
+            ))
+            conn.commit()
+
+def db_load_recent_events(limit=200):
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT payload_json FROM events ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [json.loads(r[0]) for r in reversed(rows)]
+
+# Bootstrap in-memory results from DB on startup
+init_db()
+results = db_load_recent_events(200)
+
+
+# ================= SESSION RISK SCORE =================
+def update_session_risk(attack_type: str | None, label: str, now: float) -> float:
+    """
+    Accumulate risk when attacks are detected; decay slowly when benign.
+    Returns the new score (0–100).
+    """
+    alpha = session_risk["ema_alpha"]
+    score = session_risk["score"]
+
+    if label == "ATTACK":
+        weight = ATTACK_RISK_WEIGHTS.get(attack_type or "Unknown", 35)
+        # Boost: new score is EMA-blended toward the attack weight
+        score = min(100.0, score + weight * alpha * (1.0 - score / 100.0) * 10)
+        session_risk["last_attack_time"] = now
+    elif label == "SILENCE":
+        score = min(100.0, score + 20 * alpha * (1.0 - score / 100.0) * 5)
+    else:
+        # Passive decay
+        last = session_risk["last_attack_time"]
+        if last:
+            elapsed = now - last
+            decay = session_risk["decay_rate"] * elapsed
+            score = max(0.0, score - decay)
+
+    session_risk["score"] = round(float(score), 2)
+    return session_risk["score"]
+
+
+def risk_level(score: float) -> str:
+    if score >= 75:
+        return "CRITICAL"
+    if score >= 50:
+        return "HIGH"
+    if score >= 25:
+        return "MEDIUM"
+    return "LOW"
+
+
+# ================= INCIDENT CHAINING =================
+def update_incident(record: dict, now: float) -> str | None:
+    """
+    Group temporally-close attacks into named incidents.
+    Returns the incident_id string if this record belongs to an incident, else None.
+    """
+    label = record.get("label")
+    if label not in ("ATTACK", "SILENCE"):
+        # Benign — check if we should close the active incident
+        active = incident_state["active"]
+        if active and (now - active["last_event_time"]) > INCIDENT_WINDOW_SEC:
+            active["status"] = "CLOSED"
+            db_upsert_incident(active)
+            incident_state["history"].append(dict(active))
+            incident_state["active"] = None
+        return None
+
+    active = incident_state["active"]
+    attack_type = record.get("attack_type") or "Unknown"
+    kill_chain = record.get("kill_chain_stage") or "Unknown"
+    risk = record.get("session_risk_score", 0)
+
+    if active is None or (now - active["last_event_time"]) > INCIDENT_WINDOW_SEC:
+        # Start a new incident
+        incident_state["incident_counter"] += 1
+        inc_id = f"INC-{incident_state['incident_counter']:04d}"
+        active = {
+            "incident_id": inc_id,
+            "first_seen": record["timestamp"],
+            "last_seen": record["timestamp"],
+            "last_event_time": now,
+            "attack_types": set([attack_type]),
+            "kill_chain_stages": set([kill_chain]),
+            "kill_chain_progression": [kill_chain],
+            "peak_risk": risk,
+            "event_count": 1,
+            "status": "ACTIVE",
+        }
+        incident_state["active"] = active
+    else:
+        # Extend existing incident
+        active["last_seen"] = record["timestamp"]
+        active["last_event_time"] = now
+        active["attack_types"].add(attack_type)
+        active["kill_chain_stages"].add(kill_chain)
+        # Only append to progression if it's a new/later stage
+        if kill_chain not in active["kill_chain_progression"]:
+            active["kill_chain_progression"].append(kill_chain)
+        active["peak_risk"] = max(active["peak_risk"], risk)
+        active["event_count"] += 1
+
+    db_upsert_incident(active)
+    return active["incident_id"]
+
+
+def get_incident_summary(incident: dict) -> dict:
+    """Clean JSON-safe summary of an incident for the API/dashboard."""
+    stages = incident.get("kill_chain_progression", list(incident.get("kill_chain_stages", [])))
+    return {
+        "incident_id": incident["incident_id"],
+        "status": incident["status"],
+        "first_seen": incident["first_seen"],
+        "last_seen": incident["last_seen"],
+        "attack_types": list(incident["attack_types"]),
+        "kill_chain_stages": list(incident["kill_chain_stages"]),
+        "kill_chain_progression": stages,
+        "peak_risk": incident["peak_risk"],
+        "event_count": incident["event_count"],
+        "is_multi_stage": len(incident["kill_chain_stages"]) > 1,
+    }
+
+
+# ================= SOC CLASSIFY =================
 def soc_classify(features: np.ndarray):
-    """
-    Returns:
-      soc_attack_name (str|None),
-      explanations (list),
-      mitre_attack (list)
-    """
     explanations = []
     mitre_attack = []
 
@@ -288,7 +552,14 @@ def confidence_decay(last_time, base=80):
 
 
 # ================= SILENCE DETECTION =================
-def is_silence(x: np.ndarray) -> bool:
+def is_silence(x: np.ndarray, source: str = "real") -> bool:
+    """
+    Returns True if traffic matches a silence/evasion signature.
+    Passing source="offline" suppresses the check — used when the
+    internet is genuinely down so we don't raise false evasion alerts.
+    """
+    if source == "offline":
+        return False
     pps = float(x[FEATURE_NAMES.index("packets_per_second")])
     bps = float(x[FEATURE_NAMES.index("bytes_per_second")])
     sr = float(x[FEATURE_NAMES.index("silence_ratio")])
@@ -348,7 +619,6 @@ def mahalanobis_explain(x_vec: np.ndarray):
         }
         for i in top_idx
     ]
-
     return dist, z_scores, top
 
 
@@ -404,7 +674,6 @@ def mahalanobis_counterfactuals(x_vec: np.ndarray, top_features: list | None = N
             "closest_suggested_value": float(closest),
             "delta_needed": float(closest - current),
         })
-
     return cfs
 
 
@@ -453,7 +722,7 @@ def predict(payload: LogPayload):
 
     now = time.time()
     pps = float(x[FEATURE_NAMES.index("packets_per_second")])
-    silence_flag = is_silence(x)
+    silence_flag = is_silence(x, source=payload.source)
 
     x_vec = extract_baseline_vector(x)
     mahal_distance, z_scores, top_deviating_features = mahalanobis_explain(x_vec)
@@ -477,6 +746,8 @@ def predict(payload: LogPayload):
         }]
         mitre_attack = MITRE_MAP.get("Persistence (Low-and-Slow)", [])
 
+        risk = update_session_risk("Persistence (Low-and-Slow)", "ATTACK", now)
+
         record = {
             "timestamp": datetime.utcnow().isoformat(),
             "label": "ATTACK",
@@ -490,15 +761,30 @@ def predict(payload: LogPayload):
             "counterfactuals": counterfactuals,
             "explanations": explanations,
             "mitre_attack": mitre_attack,
-            "source": payload.source
+            "session_risk_score": risk,
+            "risk_level": risk_level(risk),
+            "source": payload.source,
+            "incident_id": None,  # filled below
         }
-        results.append(record)
+        inc_id = update_incident(record, now)
+        record["incident_id"] = inc_id
 
-        # ── Telegram alert ──
+        # ── SILENCE INTELLIGENCE ──
+        bps = float(x[FEATURE_NAMES.index("bytes_per_second")])
+        record.update(silence.process(record, source=payload.source, pps=pps, bps=bps))
+
+        # ── GEO IP ENRICHMENT ──
+        _src_ip = payload.source if payload.source not in ("simulation", "real") else None
+        record = geo_enrich(record, source_ip=_src_ip)
+
+        # ── LLM ENRICHMENT ──
+        record = enrich_with_llm(record)
+
+        results.append(record)
+        db_insert_event(record)
         msg = build_telegram_message(record)
         if msg:
             send_telegram_alert(msg)
-
         return record
 
     # ---------- ML PIPELINE ----------
@@ -549,12 +835,14 @@ def predict(payload: LogPayload):
         attack_type = "Network Silence"
         kill_chain_stage = None
         confidence = 50
-
         explanations = [{
             "signal": "Network Silence",
             "why": f"Silence detected: (pps <= {SILENCE_PPS_TH} AND bps <= {SILENCE_BPS_TH}) OR (silence_ratio >= {SILENCE_RATIO_TH})."
         }]
         mitre_attack = MITRE_MAP.get("Network Silence", [])
+
+    # ---------- SESSION RISK ----------
+    risk = update_session_risk(attack_type, label, now)
 
     # ---------- SAFE ONLINE LEARNING ----------
     health_state["seen"] += 1
@@ -572,7 +860,6 @@ def predict(payload: LogPayload):
 
     if accepted_for_learning:
         health_state["accepted"] += 1
-
         ref_mu = baseline_context["mean"] if baseline_context["mean"] is not None else shadow_baseline["mean"]
         if ref_mu is None:
             drift = 0.0
@@ -582,9 +869,7 @@ def predict(payload: LogPayload):
             else:
                 ref_sigma = np.sqrt(np.maximum(np.abs(ref_mu) * 0.1, 1e-3))
             drift = float(np.sqrt(np.sum(((x_vec - ref_mu) / ref_sigma) ** 2)))
-
         health_state["drift_ema"] = (1.0 - HEALTH_BETA) * health_state["drift_ema"] + HEALTH_BETA * drift
-
         update_shadow_baseline(x_vec)
         promote_shadow_baseline()
 
@@ -601,12 +886,29 @@ def predict(payload: LogPayload):
         "counterfactuals": counterfactuals,
         "explanations": explanations if isinstance(explanations, list) else [],
         "mitre_attack": mitre_attack if isinstance(mitre_attack, list) else [],
-        "source": payload.source
+        "session_risk_score": risk,
+        "risk_level": risk_level(risk),
+        "source": payload.source,
+        "incident_id": None,
     }
 
-    results.append(record)
+    inc_id = update_incident(record, now)
+    record["incident_id"] = inc_id
 
-    # ── Telegram alert (ATTACK or SILENCE only) ──
+    # ── SILENCE INTELLIGENCE ──
+    bps = float(x[FEATURE_NAMES.index("bytes_per_second")])
+    record.update(silence.process(record, source=payload.source, pps=pps, bps=bps))
+
+    # ── GEO IP ENRICHMENT ──
+    _src_ip = payload.source if payload.source not in ("simulation", "real") else None
+    record = geo_enrich(record, source_ip=_src_ip)
+
+    # ── LLM ENRICHMENT ──
+    record = enrich_with_llm(record)
+
+    results.append(record)
+    db_insert_event(record)
+
     msg = build_telegram_message(record)
     if msg:
         send_telegram_alert(msg)
@@ -617,6 +919,92 @@ def predict(payload: LogPayload):
 @app.get("/results")
 def get_results():
     return [{k: py(v) for k, v in r.items()} for r in results]
+
+
+# ================= /stats ENDPOINT =================
+@app.get("/stats")
+def get_stats():
+    if not results:
+        return {"total_events": 0}
+
+    labels = [r.get("label") for r in results]
+    attack_types = [r.get("attack_type") for r in results if r.get("label") == "ATTACK"]
+    confidences = [r.get("confidence", 0) for r in results if r.get("label") == "ATTACK"]
+    anomaly_scores = [r.get("anomaly_score", 0) for r in results]
+
+    total = len(results)
+    total_attacks = labels.count("ATTACK")
+    total_benign = labels.count("BENIGN")
+    total_silence = labels.count("SILENCE")
+
+    # Attack type breakdown
+    type_counts: dict[str, int] = {}
+    for t in attack_types:
+        if t:
+            type_counts[t] = type_counts.get(t, 0) + 1
+
+    # Attack rate per minute (using first/last timestamp)
+    attack_rate_per_min = 0.0
+    try:
+        first_ts = datetime.fromisoformat(results[0]["timestamp"])
+        last_ts = datetime.fromisoformat(results[-1]["timestamp"])
+        span_min = max((last_ts - first_ts).total_seconds() / 60, 1.0)
+        attack_rate_per_min = round(total_attacks / span_min, 3)
+    except Exception:
+        pass
+
+    # Kill chain stage breakdown
+    kc_counts: dict[str, int] = {}
+    for r in results:
+        kc = r.get("kill_chain_stage")
+        if kc:
+            kc_counts[kc] = kc_counts.get(kc, 0) + 1
+
+    most_active_kc = max(kc_counts, key=kc_counts.get) if kc_counts else None
+
+    # False positive estimate: ATTACK events where confidence < 70
+    low_conf_attacks = sum(1 for r in results if r.get("label") == "ATTACK" and r.get("confidence", 100) < 70)
+    fp_rate_est = round(low_conf_attacks / max(total_attacks, 1) * 100, 1)
+
+    # Incident summary
+    active_inc = incident_state["active"]
+    completed_incs = incident_state["history"]
+
+    current_risk = session_risk["score"]
+
+    return {
+        "total_events": total,
+        "total_attacks": total_attacks,
+        "total_benign": total_benign,
+        "total_silence": total_silence,
+        "attack_rate_per_minute": attack_rate_per_min,
+        "attack_type_breakdown": type_counts,
+        "kill_chain_stage_breakdown": kc_counts,
+        "most_active_kill_chain_stage": most_active_kc,
+        "avg_confidence": round(float(np.mean(confidences)), 2) if confidences else 0,
+        "avg_anomaly_score": round(float(np.mean(anomaly_scores)), 6) if anomaly_scores else 0,
+        "estimated_fp_rate_pct": fp_rate_est,
+        "session_risk_score": current_risk,
+        "risk_level": risk_level(current_risk),
+        "active_incident": get_incident_summary(active_inc) if active_inc else None,
+        "completed_incidents": [get_incident_summary(i) for i in completed_incs[-5:]],
+        "total_incidents": incident_state["incident_counter"],
+    }
+
+
+# ================= /incidents ENDPOINT =================
+@app.get("/incidents")
+def get_incidents():
+    active = incident_state["active"]
+    history = incident_state["history"]
+    all_incidents = ([get_incident_summary(active)] if active else []) + \
+                    [get_incident_summary(i) for i in reversed(history)]
+    return {
+        "total": incident_state["incident_counter"],
+        "active": get_incident_summary(active) if active else None,
+        "history": [get_incident_summary(i) for i in reversed(history)],
+        "all": all_incidents,
+    }
 
 
 def compute_baseline_health() -> dict:
@@ -696,3 +1084,41 @@ def get_baseline():
         "learn_cooldown_sec": int(LEARN_COOLDOWN),
         "promotion_count": int(PROMOTION_COUNT),
     }
+
+
+# ================= SILENCE ENDPOINTS =================
+@app.get("/health")
+def get_health():
+    """Overall system health — useful for monitoring and demos."""
+    return {
+        "status": "ok",
+        "timestamp": datetime.utcnow().isoformat(),
+        "llm": llm_status(),
+        "baseline": {
+            "active": baseline_context["mean"] is not None,
+            "shadow_count": int(shadow_baseline["count"]),
+        },
+        "events_in_memory": len(results),
+        "active_incident": incident_state["active"] is not None,
+        "session_risk": session_risk["score"],
+    }
+
+
+@app.get("/silence/map")
+def get_silence_map():
+    return {
+        "hosts":   silence.get_subnet_map(),
+        "subnets": silence.get_subnet_summary(),
+        "status":  silence.status(),
+    }
+
+@app.get("/silence/episodes")
+def get_silence_episodes():
+    return {
+        "active":  silence.get_active_episodes(),
+        "summary": silence.get_duration_summary(),
+    }
+
+@app.get("/silence/status")
+def get_silence_status():
+    return silence.status()
