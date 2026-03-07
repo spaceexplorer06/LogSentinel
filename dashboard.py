@@ -930,11 +930,33 @@ if baseline_info and isinstance(baseline_info, dict):
     health_color = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴", "BOOTSTRAP": "⚪"}.get(
         bh.get("status", "BOOTSTRAP"), "⚪"
     )
-    b1, b2, b3, b4 = st.columns(4)
-    b1.metric("Shadow Samples",    scount)
-    b2.metric("Until Promotion",   remaining)
-    b3.metric("Baseline Active",   "Yes" if bmean is not None else "No")
+    pg        = baseline_info.get("poison_guard", {})
+    pg_blocks = pg.get("blocked_promotions", 0)
+    pg_drift  = pg.get("last_blocked_drift")
+    pg_icon   = "🔴" if pg_blocks > 0 else "🟢"
+
+    b1, b2, b3, b4, b5 = st.columns(5)
+    b1.metric("Shadow Samples",  scount)
+    b2.metric("Until Promotion", remaining)
+    b3.metric("Baseline Active", "Yes" if bmean is not None else "No")
     b4.metric("Health", f'{health_color} {bh.get("status","BOOTSTRAP")} ({bh.get("score",0)})')
+    b5.metric("Poison Blocks",   f"{pg_icon} {pg_blocks}")
+
+    if pg_blocks > 0:
+        import datetime as _dt
+        last_ts = pg.get("last_blocked_at")
+        last_ts_str = (
+            _dt.datetime.utcfromtimestamp(last_ts).strftime("%Y-%m-%d %H:%M:%S UTC")
+            if last_ts else "unknown"
+        )
+        st.warning(
+            f"⚠️ **Baseline Poisoning Attempt Detected** — "
+            f"{pg_blocks} promotion(s) blocked. "
+            f"Last blocked drift: **{pg_drift}x** max relative feature change "
+            f"(threshold: {pg.get('threshold_sigma', 1.5)}x) "
+            f"at {last_ts_str}. "
+            f"Shadow baseline was reset each time. Active baseline is unaffected."
+        )
 
     with st.expander("Baseline vectors + health details"):
         hc1, hc2, hc3 = st.columns(3)
@@ -953,10 +975,13 @@ if baseline_info and isinstance(baseline_info, dict):
         with hc3:
             st.caption("Health metrics")
             st.json({
-                "accept_rate_ema": round(bh.get("accept_rate_ema", 0), 4),
-                "drift_ema":       round(bh.get("drift_ema", 0), 4),
-                "sigma_median":    bh.get("sigma_median"),
-                "sigma_min":       bh.get("sigma_min"),
+                "accept_rate_ema":      round(bh.get("accept_rate_ema", 0), 4),
+                "drift_ema":            round(bh.get("drift_ema", 0), 4),
+                "sigma_median":         bh.get("sigma_median"),
+                "sigma_min":            bh.get("sigma_min"),
+                "poison_blocked_total": pg_blocks,
+                "poison_last_drift":    pg_drift,
+                "poison_threshold_s":   pg.get("threshold_sigma", 4.0),
             })
 
 st.markdown("---")

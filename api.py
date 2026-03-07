@@ -181,6 +181,36 @@ PROMOTION_COUNT = 50
 LEARN_COOLDOWN = 600
 MAHAL_THRESHOLD = 3.0
 
+# ================= BASELINE POISON GUARD =================
+# Maximum normalised distance the shadow mean may drift from the active
+# baseline before promotion is blocked.  Expressed in units of baseline
+# standard deviation (same scale as Mahalanobis distance).
+#
+# Attack scenario this prevents:
+#   An adversary sends crafted-but-below-threshold traffic for ~4 minutes
+#   (50 windows × 5 s).  Each window looks "BENIGN" so it passes
+#   accepted_for_learning and gradually shifts the shadow mean.  On
+#   promotion the new baseline treats the adversary's traffic as normal,
+#   blinding the Mahalanobis detector to future attacks of the same kind.
+#
+# How the guard works:
+#   Before promoting shadow → active we compute the normalised distance
+#   between the shadow mean and the current active mean.  If it exceeds
+#   POISON_DRIFT_THRESHOLD we reject the promotion, reset the shadow,
+#   log a warning, and increment a tamper counter exposed on /baseline.
+# Maximum per-feature relative change allowed between shadow mean and active
+# baseline before promotion is blocked.  1.5 = 150% change in any single
+# feature triggers the guard.  Tune down to 1.0 to be stricter.
+POISON_DRIFT_THRESHOLD = 1.5   # relative change (dimensionless)
+POISON_MIN_ACTIVE_SAMPLES = 10 # don't guard until active baseline is established
+
+# Tamper counter — incremented on every blocked promotion
+poison_guard_state = {
+    "blocked_promotions": 0,
+    "last_blocked_at": None,
+    "last_blocked_drift": None,
+}
+
 # ================= SILENCE PARAMS =================
 SILENCE_PPS_TH = 1.0
 SILENCE_BPS_TH = 200.0
@@ -687,16 +717,65 @@ def update_shadow_baseline(x_vec: np.ndarray):
     shadow_baseline["count"] += 1
 
 
+def _poison_drift(candidate_mu: np.ndarray) -> float:
+    """
+    Measures how far the candidate shadow mean has drifted from the active
+    baseline, expressed as the maximum per-feature relative change:
+
+        max_i ( |candidate[i] - active[i]| / max(|active[i]|, 1e-6) )
+
+    This is scale-invariant — bytes_per_second and rst_ratio contribute
+    equally regardless of their absolute magnitudes.  A value of 1.0 means
+    at least one feature has changed by 100% of its baseline value.
+
+    Returns 0.0 if no active baseline exists yet.
+    """
+    active_mu = baseline_context["mean"]
+    if active_mu is None:
+        return 0.0
+    denom = np.maximum(np.abs(active_mu), 1e-6)
+    return float(np.max(np.abs(candidate_mu - active_mu) / denom))
+
+
 def promote_shadow_baseline():
-    if shadow_baseline["count"] >= PROMOTION_COUNT:
-        mu = shadow_baseline["mean"]
-        scale = np.maximum(np.abs(mu) * 0.1, 1e-3)
-        cov = np.diag(scale)
-        baseline_context["mean"] = mu
-        baseline_context["cov_inv"] = np.linalg.inv(cov)
-        baseline_context["scale"] = scale
-        baseline_context["last_update"] = time.time()
-        shadow_baseline["count"] = 0
+    if shadow_baseline["count"] < PROMOTION_COUNT:
+        return
+
+    candidate_mu = shadow_baseline["mean"]
+
+    # ── POISON GUARD ────────────────────────────────────────────────────────
+    # Only run guard once an active baseline exists and has been stable long
+    # enough to be trustworthy.
+    active_mu = baseline_context["mean"]
+    if active_mu is not None and health_state["accepted"] >= POISON_MIN_ACTIVE_SAMPLES:
+        drift = _poison_drift(candidate_mu)
+        if drift > POISON_DRIFT_THRESHOLD:
+            # Block the promotion — shadow is too far from known-good baseline
+            poison_guard_state["blocked_promotions"] += 1
+            poison_guard_state["last_blocked_at"] = time.time()
+            poison_guard_state["last_blocked_drift"] = round(drift, 3)
+
+            print(
+                f"[POISON GUARD] ⚠️  Promotion BLOCKED — shadow drift={drift:.3f}σ "
+                f"exceeds threshold={POISON_DRIFT_THRESHOLD}σ  "
+                f"(total blocks={poison_guard_state['blocked_promotions']})"
+            )
+
+            # Reset shadow so it starts re-learning from scratch.
+            # We keep the active baseline untouched.
+            shadow_baseline["mean"] = None
+            shadow_baseline["count"] = 0
+            return
+    # ── END POISON GUARD ────────────────────────────────────────────────────
+
+    mu = candidate_mu
+    scale = np.maximum(np.abs(mu) * 0.1, 1e-3)
+    cov = np.diag(scale)
+    baseline_context["mean"] = mu
+    baseline_context["cov_inv"] = np.linalg.inv(cov)
+    baseline_context["scale"] = scale
+    baseline_context["last_update"] = time.time()
+    shadow_baseline["count"] = 0
 
 
 def baseline_pps() -> float | None:
@@ -1083,6 +1162,12 @@ def get_baseline():
         "mahal_threshold": py(MAHAL_THRESHOLD),
         "learn_cooldown_sec": int(LEARN_COOLDOWN),
         "promotion_count": int(PROMOTION_COUNT),
+        "poison_guard": {
+            "threshold_sigma": POISON_DRIFT_THRESHOLD,
+            "blocked_promotions": poison_guard_state["blocked_promotions"],
+            "last_blocked_at": py(poison_guard_state["last_blocked_at"]),
+            "last_blocked_drift": poison_guard_state["last_blocked_drift"],
+        },
     }
 
 
