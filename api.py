@@ -36,7 +36,6 @@ FEATURE_NAMES = [
 ]
 
 # ---------- BASELINE FEATURES (MULTIVARIATE) ----------
-# Expanded to include stronger "semantic" scan indicators too.
 BASELINE_FEATURES = [
     "unique_dst_ports",
     "rst_ratio",
@@ -50,8 +49,6 @@ BASELINE_IDX = [FEATURE_NAMES.index(f) for f in BASELINE_FEATURES]
 PPS_IN_BASELINE = BASELINE_FEATURES.index("packets_per_second")
 
 # ---------- FEATURE-WEIGHTED MAHALANOBIS ----------
-# Bigger weight => feature matters more for the trust gate.
-# Smaller weight => feature matters less (easier to spoof / noisier).
 BASELINE_WEIGHTS = {
     "unique_dst_ports": 2.0,
     "rst_ratio": 2.0,
@@ -70,7 +67,7 @@ SOC_RULES = [
     {"name": "Data Exfiltration", "conditions": {"bytes_per_second": 1_000_000}},
 ]
 
-# ================= MITRE MAP (for dashboard) =================
+# ================= MITRE MAP =================
 MITRE_MAP = {
     "Port Scan": [
         {"tactic": "Reconnaissance", "technique": "T1046", "name": "Network Service Scanning"}
@@ -105,40 +102,135 @@ attack_context = {
 
 # ---------- ACTIVE BASELINE ----------
 baseline_context = {
-    "mean": None,       # vector mean (EMA)
-    "cov_inv": None,    # inverse covariance for Mahalanobis gating
-    "scale": None,      # diagonal variances used to build cov_inv (for explainability)
+    "mean": None,
+    "cov_inv": None,
+    "scale": None,
     "last_update": None
 }
 
 # ---------- QUARANTINED BASELINE ----------
 shadow_baseline = {
-    "mean": None,       # shadow vector mean (EMA)
+    "mean": None,
     "count": 0
 }
 
-# ---------- BASELINE HEALTH (meta-monitoring) ----------
-# Tracks whether the baseline is stable/reliable (for SOC meta-monitoring).
+# ---------- BASELINE HEALTH ----------
 health_state = {
     "seen": 0,
     "accepted": 0,
-    "accept_rate_ema": 0.0,   # EMA of accept decisions (1=accepted,0=blocked)
-    "drift_ema": 0.0,         # EMA of normalized drift when accepted
+    "accept_rate_ema": 0.0,
+    "drift_ema": 0.0,
 }
-HEALTH_BETA = 0.05  # smoothing for health metrics
+HEALTH_BETA = 0.05
 
 # ================= LEARNING PARAMS =================
 EMA_ALPHA = 0.05
 PROMOTION_COUNT = 50
-LEARN_COOLDOWN = 600          # seconds after attack where learning is frozen
-MAHAL_THRESHOLD = 3.0         # trust gate
+LEARN_COOLDOWN = 600
+MAHAL_THRESHOLD = 3.0
 
 # ================= SILENCE PARAMS =================
-SILENCE_PPS_TH = 1.0          # below this = very low traffic
-SILENCE_BPS_TH = 200.0        # bytes/sec threshold for silence
-SILENCE_RATIO_TH = 0.8        # if you feed a meaningful silence_ratio feature
+SILENCE_PPS_TH = 1.0
+SILENCE_BPS_TH = 200.0
+SILENCE_RATIO_TH = 0.8
 
 # ================= UTILS =================
+
+import requests
+
+# ================= TELEGRAM ALERT =================
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8214370814:AAHwZcyqjONZSwglH2waZkJwN-f7MHeDpS8")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "1714048754")
+
+def send_telegram_alert(message: str):
+    """Send a simple alert message to Telegram."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
+    try:
+        requests.post(url, json=payload, timeout=5)
+    except Exception as e:
+        print(f"[Telegram Alert Error] {e}")
+
+
+def build_telegram_message(record: dict) -> str | None:
+    """
+    Build a rich Telegram alert message from a prediction record.
+    Returns None for BENIGN records (no alert needed).
+    """
+    label = record.get("label", "BENIGN")
+    if label == "BENIGN":
+        return None
+
+    attack_type = record.get("attack_type") or "Unknown"
+    confidence = record.get("confidence", 0)
+    kill_chain = record.get("kill_chain_stage") or "N/A"
+    timestamp = record.get("timestamp", datetime.utcnow().isoformat())
+    source = record.get("source", "unknown")
+    mahal = record.get("mahal_distance")
+    anomaly_score = record.get("anomaly_score")
+
+    # Choose emoji based on severity / label
+    if label == "ATTACK":
+        emoji = "🚨"
+    elif label == "SILENCE":
+        emoji = "🔇"
+    else:
+        emoji = "⚠️"
+
+    lines = [
+        f"{emoji} <b>LogSentinel SOC Alert</b> {emoji}",
+        f"",
+        f"🕒 <b>Time:</b> {timestamp} UTC",
+        f"📡 <b>Source:</b> {source}",
+        f"🏷️ <b>Label:</b> {label}",
+        f"⚔️ <b>Attack Type:</b> {attack_type}",
+        f"🔗 <b>Kill Chain Stage:</b> {kill_chain}",
+        f"📊 <b>Confidence:</b> {confidence:.1f}%",
+    ]
+
+    if anomaly_score is not None and anomaly_score > 0:
+        lines.append(f"📈 <b>Anomaly Score (MSE):</b> {anomaly_score:.6f}")
+
+    if mahal is not None:
+        lines.append(f"📐 <b>Mahalanobis Distance:</b> {mahal:.3f}")
+
+    # MITRE ATT&CK techniques
+    mitre = record.get("mitre_attack")
+    if mitre:
+        lines.append(f"")
+        lines.append(f"🗺️ <b>MITRE ATT&amp;CK:</b>")
+        for m in mitre:
+            lines.append(f"  • [{m.get('technique')}] {m.get('name')} <i>({m.get('tactic')})</i>")
+
+    # Top deviating features
+    top = record.get("top_deviating_features")
+    if top:
+        lines.append(f"")
+        lines.append(f"🔍 <b>Top Deviating Features:</b>")
+        for t in top[:3]:
+            feat = t.get("feature", "?")
+            z = t.get("z", 0.0)
+            contrib = t.get("contribution", 0.0)
+            direction = "▲" if z > 0 else "▼"
+            lines.append(f"  {direction} {feat}: z={z:+.2f}, contrib={contrib:.2f}")
+
+    # Explanations (first one only to keep message concise)
+    explanations = record.get("explanations")
+    if explanations:
+        first_exp = explanations[0]
+        why = first_exp.get("why", "")
+        if why:
+            lines.append(f"")
+            lines.append(f"💡 <b>Why:</b> {why}")
+
+    lines.append(f"")
+    lines.append(f"<i>— LogSentinel Autonomous SOC</i>")
+
+    return "\n".join(lines)
+
+
 def py(v):
     """Convert NumPy scalars to native Python types (JSON-safe)."""
     if isinstance(v, (np.float32, np.float64)):
@@ -197,14 +289,9 @@ def confidence_decay(last_time, base=80):
 
 # ================= SILENCE DETECTION =================
 def is_silence(x: np.ndarray) -> bool:
-    """
-    Silence-aware blocking:
-    If traffic is essentially inactive, we DO NOT allow it to update baselines.
-    """
     pps = float(x[FEATURE_NAMES.index("packets_per_second")])
     bps = float(x[FEATURE_NAMES.index("bytes_per_second")])
     sr = float(x[FEATURE_NAMES.index("silence_ratio")])
-
     return (pps <= SILENCE_PPS_TH and bps <= SILENCE_BPS_TH) or (sr >= SILENCE_RATIO_TH)
 
 
@@ -221,60 +308,35 @@ def safe_to_learn(now: float) -> bool:
 
 
 def mahalanobis_ok(x_vec: np.ndarray) -> bool:
-    """
-    Feature-weighted Mahalanobis gate:
-    distance computed in weighted feature space to emphasize security-relevant signals.
-    """
     mu = baseline_context["mean"]
     cov_inv = baseline_context["cov_inv"]
-
     if mu is None or cov_inv is None:
-        return True  # allow early bootstrapping into quarantine
-
+        return True
     delta = x_vec - mu
-
-    # Apply feature weights (volume knobs) before measuring distance
     delta_w = delta * WEIGHT_VEC
-
-    # With diagonal-ish cov_inv this is fast; still works for any SPD cov_inv.
     dist = float(np.sqrt(delta_w.T @ cov_inv @ delta_w))
     return dist <= MAHAL_THRESHOLD
 
 
 def mahalanobis_explain(x_vec: np.ndarray):
-    """
-    Explainable Mahalanobis details (used for dashboards / judges).
-
-    Returns:
-        dist (float|None): feature-weighted Mahalanobis distance to current baseline.
-        z_scores (dict|None): per-feature normalized deviation (delta / std).
-        top (list|None): top 3 deviating baseline features ranked by |z| * weight.
-    """
     mu = baseline_context["mean"]
     cov_inv = baseline_context["cov_inv"]
-
     if mu is None or cov_inv is None:
         return None, None, None
 
     delta = x_vec - mu
-
-    # ---- distance (same as the trust gate) ----
     delta_w = delta * WEIGHT_VEC
     dist = float(np.sqrt(delta_w.T @ cov_inv @ delta_w))
 
-    # ---- z-scores (human-friendly) ----
     scale = baseline_context.get("scale")
     if scale is None:
-        # Fallback: if cov_inv is diagonal, scale = 1/diag(cov_inv)
         diag = np.diag(cov_inv)
         scale = np.where(diag > 0, 1.0 / diag, 1e-3)
 
     std = np.sqrt(np.maximum(scale, 1e-12))
     z = delta / std
-
     z_scores = {BASELINE_FEATURES[i]: float(z[i]) for i in range(len(BASELINE_FEATURES))}
 
-    # rank by contribution used in the gate: |z| * weight
     contrib = np.abs(z) * WEIGHT_VEC
     top_idx = np.argsort(-contrib)[:3]
     top = [
@@ -291,13 +353,6 @@ def mahalanobis_explain(x_vec: np.ndarray):
 
 
 def mahalanobis_counterfactuals(x_vec: np.ndarray, top_features: list | None = None):
-    """
-    Counterfactuals: for an out-of-bound sample, suggest the *minimal* per-feature change
-    required to bring the weighted Mahalanobis distance under the gate threshold, assuming
-    other features stay the same.
-
-    This is NOT retraining. It's pure math over the current baseline (mu, scale, weights).
-    """
     mu = baseline_context["mean"]
     cov_inv = baseline_context["cov_inv"]
     scale = baseline_context.get("scale")
@@ -305,19 +360,16 @@ def mahalanobis_counterfactuals(x_vec: np.ndarray, top_features: list | None = N
     if mu is None or cov_inv is None:
         return None
 
-    # We expect diagonal cov_inv (built from diag(scale)), but handle any matrix by using its diagonal as approximation.
     if scale is None:
         diag = np.diag(cov_inv)
         scale = np.where(diag > 0, 1.0 / diag, 1e-3)
 
-    # distance^2 = sum_i (w_i * delta_i)^2 / scale_i   (since cov_inv = diag(1/scale))
     delta = x_vec - mu
-    a = (WEIGHT_VEC ** 2) / np.maximum(scale, 1e-12)  # coefficients per feature
+    a = (WEIGHT_VEC ** 2) / np.maximum(scale, 1e-12)
     terms = a * (delta ** 2)
     dist2 = float(np.sum(terms))
     tau2 = float(MAHAL_THRESHOLD ** 2)
 
-    # Choose which features to generate counterfactuals for: default to the top 3 contributors.
     if top_features is None:
         contrib = np.abs(delta) * WEIGHT_VEC / np.sqrt(np.maximum(scale, 1e-12))
         top_idx = np.argsort(-contrib)[:3]
@@ -327,12 +379,9 @@ def mahalanobis_counterfactuals(x_vec: np.ndarray, top_features: list | None = N
 
     cfs = []
     for i in top_idx:
-        # If already within gate and this feature isn't pushing it, you can still show the safe range.
         others = dist2 - terms[i]
-        remaining = tau2 - others  # budget left for this feature
+        remaining = tau2 - others
         if remaining <= 0:
-            # Other features alone exceed the threshold; changing only this feature can't fix it.
-            # Provide per-feature +/-3sigma band as a reasonable "safe band".
             std_i = float(np.sqrt(np.maximum(scale[i], 1e-12)))
             bound = MAHAL_THRESHOLD * std_i / float(max(WEIGHT_VEC[i], 1e-6))
         else:
@@ -341,8 +390,6 @@ def mahalanobis_counterfactuals(x_vec: np.ndarray, top_features: list | None = N
         min_ok = float(mu[i] - bound)
         max_ok = float(mu[i] + bound)
         current = float(x_vec[i])
-
-        # Minimal change: clamp current to [min_ok, max_ok]
         closest = current
         if current < min_ok:
             closest = min_ok
@@ -362,7 +409,6 @@ def mahalanobis_counterfactuals(x_vec: np.ndarray, top_features: list | None = N
 
 
 def update_shadow_baseline(x_vec: np.ndarray):
-    """Vector EMA update in quarantine."""
     if shadow_baseline["mean"] is None:
         shadow_baseline["mean"] = x_vec
     else:
@@ -373,24 +419,14 @@ def update_shadow_baseline(x_vec: np.ndarray):
 
 
 def promote_shadow_baseline():
-    """
-    Promote only after enough trusted benign samples (quarantine).
-
-    NOTE: We keep a robust diagonal covariance for speed.
-    Feature weights are applied in the gate (mahalanobis_ok), not here.
-    """
     if shadow_baseline["count"] >= PROMOTION_COUNT:
         mu = shadow_baseline["mean"]
-
-        # Robust diagonal covariance scale (avoid negatives / zeros)
         scale = np.maximum(np.abs(mu) * 0.1, 1e-3)
         cov = np.diag(scale)
-
         baseline_context["mean"] = mu
         baseline_context["cov_inv"] = np.linalg.inv(cov)
         baseline_context["scale"] = scale
         baseline_context["last_update"] = time.time()
-
         shadow_baseline["count"] = 0
 
 
@@ -402,10 +438,6 @@ def baseline_pps() -> float | None:
 
 
 def is_low_and_slow(current_pps: float) -> bool:
-    """
-    Persistence check based on learned baseline pps:
-    if pps drops below 20% of normal shortly after an attack => suspicious persistence.
-    """
     bpps = baseline_pps()
     if bpps is None or bpps <= 0:
         return False
@@ -423,15 +455,12 @@ def predict(payload: LogPayload):
     pps = float(x[FEATURE_NAMES.index("packets_per_second")])
     silence_flag = is_silence(x)
 
-    # Baseline vector + explainability (does not affect decisions)
     x_vec = extract_baseline_vector(x)
     mahal_distance, z_scores, top_deviating_features = mahalanobis_explain(x_vec)
 
-    # Counterfactuals: minimal changes to fall back inside the Mahalanobis trust region
     top_names = [d.get("feature") for d in top_deviating_features] if isinstance(top_deviating_features, list) else None
     counterfactuals = mahalanobis_counterfactuals(x_vec, top_names) if mahal_distance is not None else None
 
-    # Default fields for dashboard panels
     explanations = []
     mitre_attack = []
 
@@ -464,6 +493,12 @@ def predict(payload: LogPayload):
             "source": payload.source
         }
         results.append(record)
+
+        # ── Telegram alert ──
+        msg = build_telegram_message(record)
+        if msg:
+            send_telegram_alert(msg)
+
         return record
 
     # ---------- ML PIPELINE ----------
@@ -496,7 +531,6 @@ def predict(payload: LogPayload):
         attack_context["last_attack_time"] = now
         attack_context["last_attack_type"] = attack_type
 
-        # Explanations / MITRE for dashboard
         if soc_attack:
             explanations = soc_explanations
             mitre_attack = soc_mitre
@@ -509,7 +543,7 @@ def predict(payload: LogPayload):
             }]
             mitre_attack = []
 
-    # ---------- SILENCE LABEL (useful for dashboard) ----------
+    # ---------- SILENCE LABEL ----------
     if label == "BENIGN" and silence_flag:
         label = "SILENCE"
         attack_type = "Network Silence"
@@ -522,8 +556,7 @@ def predict(payload: LogPayload):
         }]
         mitre_attack = MITRE_MAP.get("Network Silence", [])
 
-    # ---------- SAFE ONLINE LEARNING (SILENCE-AWARE BLOCKING) ----------
-    # Health meta-monitoring counts every sample; "accepted" means it was trusted for learning.
+    # ---------- SAFE ONLINE LEARNING ----------
     health_state["seen"] += 1
 
     accepted_for_learning = (
@@ -533,7 +566,6 @@ def predict(payload: LogPayload):
         and mahalanobis_ok(x_vec)
     )
 
-    # Update acceptance-rate EMA (1 if accepted, else 0)
     health_state["accept_rate_ema"] = (1.0 - HEALTH_BETA) * health_state["accept_rate_ema"] + HEALTH_BETA * (
         1.0 if accepted_for_learning else 0.0
     )
@@ -541,12 +573,10 @@ def predict(payload: LogPayload):
     if accepted_for_learning:
         health_state["accepted"] += 1
 
-        # Measure normalized drift relative to the current reference mean
         ref_mu = baseline_context["mean"] if baseline_context["mean"] is not None else shadow_baseline["mean"]
         if ref_mu is None:
             drift = 0.0
         else:
-            # Use a robust per-feature scale: baseline sigma if available, else proxy from ref_mu
             if baseline_context["scale"] is not None:
                 ref_sigma = np.sqrt(np.maximum(baseline_context["scale"], 1e-12))
             else:
@@ -575,6 +605,12 @@ def predict(payload: LogPayload):
     }
 
     results.append(record)
+
+    # ── Telegram alert (ATTACK or SILENCE only) ──
+    msg = build_telegram_message(record)
+    if msg:
+        send_telegram_alert(msg)
+
     return record
 
 
@@ -584,8 +620,6 @@ def get_results():
 
 
 def compute_baseline_health() -> dict:
-    """Return health score/status based on acceptance rate, drift, and variance scale."""
-    # If not promoted, health is bootstrapping
     if baseline_context["mean"] is None:
         return {
             "status": "BOOTSTRAP",
@@ -606,7 +640,6 @@ def compute_baseline_health() -> dict:
         sigma_median = float(np.median(sigma))
         sigma_min = float(np.min(sigma))
 
-        # Very tiny sigma means z-scores explode -> unreliable baseline scale
         if not np.isfinite(sigma_min) or sigma_min < 1e-6:
             return {
                 "status": "RED",
@@ -617,15 +650,10 @@ def compute_baseline_health() -> dict:
                 "sigma_min": sigma_min,
             }
 
-        # Map sigma_median to [0,100] using log scale (demo-friendly, unit-agnostic)
-        # sigma_median ~1e-6 => 0, ~1 => ~100
         var_component = float(np.clip((np.log10(sigma_median + 1e-12) + 6.0) / 6.0 * 100.0, 0.0, 100.0))
 
     accept_component = float(np.clip(health_state["accept_rate_ema"] * 100.0, 0.0, 100.0))
-
-    # Drift is measured in "normalized units"; scale it relative to MAHAL_THRESHOLD
     drift_component = float(np.clip(100.0 - (health_state["drift_ema"] / max(MAHAL_THRESHOLD, 1e-6)) * 100.0, 0.0, 100.0))
-
     score = 0.4 * accept_component + 0.4 * drift_component + 0.2 * var_component
 
     if score >= 70:
