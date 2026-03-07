@@ -35,5 +35,6 @@
 1. **Clone the repository**
 
 ```bash
-git clone <your-repo-url>
-cd LogSentinel-SOC-API
+git clone https://github.com/spaceexplorer06/LogSentinel
+cd LogSentinel
+code .
