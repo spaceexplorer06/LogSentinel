@@ -1,37 +1,39 @@
-# LogSentinel 🔐
-Poison-resilient online anomaly detection for network security (autoencoder + SOC rules + quarantined baseline + weighted Mahalanobis gate + silence-aware blocking).
+# LogSentinel SOC API
+
+![Python](https://img.shields.io/badge/python-3.10+-blue) ![FastAPI](https://img.shields.io/badge/FastAPI-0.100.0-lightgrey) ![License](https://img.shields.io/badge/license-MIT-green)
+
+**LogSentinel SOC API** is a Python-based Security Operations Center (SOC) service for **real-time log anomaly detection**. It uses a hybrid approach combining baseline analytics, Mahalanobis distance, and silent breach detection to monitor satellite and defense communication systems.  
 
 ---
 
-## What it does
-- Detects anomalous traffic using an **Autoencoder** (reconstruction error).
-- Adds interpretable **SOC rules** (Port Scan / DoS / Exfil).
-- Learns a **safe online baseline**:
-  - New “normal” first goes into a **Shadow (quarantine) baseline**
-  - Promoted only after **N trusted samples**
-- Blocks baseline poisoning with a **Feature-Weighted Mahalanobis trust gate**
-- **Silence-aware**: never learns from inactivity windows (prevents baseline collapse)
+## 🚀 Features
+
+- **Log ingestion via API** (`POST /ingest`)
+- **Real-time anomaly detection**:
+  - Baseline deviation detection  
+  - Mahalanobis distance detection  
+  - Silent log inactivity/breach detection  
+- **FastAPI-based architecture** for high performance  
+- **Pretrained ML models** for robust prediction  
+- **JSON API responses** for easy integration with dashboards  
 
 ---
 
-## Project Structure
-- `api.py` → FastAPI backend (predict + results + baseline)
-- `dashboard.py` → Streamlit SOC dashboard (results + baseline tables)
-- `app.py` → Streamlit attack simulator (optional)
+## 🛠️ Tech Stack
 
-Model files (must exist beside API script):
-- `scaler.pkl`
-- `logsentinel_base.h5` (autoencoder)
-- `unsw_classifier_adaptive.h5` (classifier)
+- Python 3.10+  
+- [FastAPI](https://fastapi.tiangolo.com/)  
+- [TensorFlow/Keras](https://www.tensorflow.org/)  
+- NumPy & Pandas  
+- Joblib (for model/scaler serialization)  
+- Uvicorn (ASGI server)  
 
 ---
 
-## Setup
+## ⚡ Installation
+
+1. **Clone the repository**
+
 ```bash
-python -m venv venv
-# Windows
-venv\Scripts\activate
-# Linux/Mac
-# source venv/bin/activate
-
-pip install -r requirements.txt
+git clone <your-repo-url>
+cd LogSentinel-SOC-API
